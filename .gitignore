@@ -1,0 +1,26 @@
+# Byte-compiled / optimized files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Poetry installs into a managed venv; keep pyproject.toml and poetry.lock tracked
+# but never commit the env itself.
+
+# Editors / OS
+.idea/
+*.swp
+.DS_Store
+~$*
+
+# Test / coverage / build artifacts
+.pytest_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
