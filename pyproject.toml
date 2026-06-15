@@ -1,0 +1,32 @@
+[project]
+name = "storageinvest"
+version = "0.1.0"
+description = "Battery dispatch and storage investment modeling (linopy-based)"
+authors = [{ name = "Lere16" }]
+license = "MIT"
+requires-python = ">=3.10,<3.13"
+dependencies = [
+    # Optimization core: linopy 0.7.x requires numpy < 2, hence the numpy pin.
+    "linopy>=0.7.0,<0.8.0",
+    "highspy>=1.14.0,<2.0.0",       # HiGHS LP/MILP solver used by batterydispatch.py
+    "numpy>=1.26.4,<2.0.0",
+    "pandas>=2.2.3,<3.0.0",
+    "xarray>=2025.6.1,<2026.0.0",
+    # Plotting / analysis used by results_analysis.py
+    "matplotlib>=3.10.6,<4.0.0",
+    "seaborn>=0.13.2,<0.14.0",
+    "altair>=6.2.1,<7.0.0",
+    "plotly>=5.24.1,<6.0.0",
+    "statsmodels>=0.14.4,<0.15.0",
+    "PyYAML>=6.0.2,<7.0.0",
+    "typing-extensions>=4.15.0,<5.0.0",
+]
+
+[tool.poetry]
+# This project is a collection of runnable scripts (main.py), not an installable
+# library, so Poetry only manages the environment and does not try to build it.
+package-mode = false
+
+[build-system]
+requires = ["poetry-core>=2.0.0"]
+build-backend = "poetry.core.masonry.api"
