@@ -1,0 +1,492 @@
+\documentclass[11pt]{article}
+
+\usepackage[a4paper,margin=2.4cm]{geometry}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{parskip}
+\usepackage[colorlinks=true,linkcolor=blue,urlcolor=blue,bookmarks=false]{hyperref}
+
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\Cov}{\operatorname{Cov}}
+\newcommand{\Var}{\operatorname{Var}}
+\newcommand{\rf}{r_f}
+\newcommand{\code}[1]{\texttt{#1}}
+
+\title{\vspace{-1.5cm}\textbf{Memo: Amending the Hurdle-Rate (CAPM) Module}\\[2pt]
+\large What to change in \texttt{investment/capm.py}, why, and how to decide}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+\vspace{-1.2cm}
+
+\noindent\rule{\textwidth}{0.4pt}\\[2pt]
+\begin{tabular}{@{}ll@{}}
+\textbf{To:}   & Author of \code{investment/capm.py} \\
+\textbf{From:} & C.\ Winzer \\
+\textbf{Date:} & 15 June 2026 \\
+\textbf{Re:}   & Amendments needed before the move to scenario-based valuation \\
+\end{tabular}\\[-2pt]
+\noindent\rule{\textwidth}{0.4pt}
+
+\section{Nomenclature}
+
+Abbreviations and symbols are expanded on first use; this table is the reference
+key.
+
+{\small
+\begin{tabular}{@{}ll@{\hspace{0.3em}}ll@{}}
+\toprule
+\multicolumn{2}{@{}l}{\textbf{Abbreviations}} & \multicolumn{2}{l}{\textbf{Symbols}}\\
+\midrule
+CAPM   & Capital Asset Pricing Model            & $V$                & Project value (NPV), eq.~\ref{eq:value} \\
+WACC   & Weighted average cost of capital       & $\rf$              & Risk-free rate \\
+ERP    & Equity risk premium $(\E[r_m]-\rf)$    & $\beta_a$          & Asset (unlevered) beta (eq.~\ref{eq:beta}) \\
+NPV    & Net present value                      & $\beta_{\text{proj/util/merch}}$ & Equity beta: project/utility/merchant \\
+IRR    & Internal rate of return                & $\tau$             & Corporate tax rate \\
+DCF    & Discounted cash flow                   & $E/V,D/V,D/E$      & Capital-structure ratios \\
+CAPEX  & Capital expenditure (up-front)         & $D$                & Debt amount \\
+CF     & Cash flow                              & $K_e,K_d,K_d^{\text{at}}$ & Cost of equity / debt (pre/after-tax) \\
+DSCR   & Debt-service coverage ratio            & $\eta$             & Round-trip efficiency \\
+CFADS  & Cash flow available for debt service   & $\pi_{\text{proj}}$& Ad-hoc project premium (current) \\
+DS     & Debt service (interest + principal)    & $k$                & Project / investor discount rate \\
+SPV    & Special-purpose vehicle                & $\mathrm{CF}_t$    & Cash flow in year $t$ \\
+OLS    & Ordinary least squares                 & $\mathrm{DC}_t$    & Expected distress cost, year $t$ \\
+SE     & Standard error                         & $p_t^{\text{dist}},L$ & Distress prob.\ / loss given distress \\
+P, Q   & Real-world / risk-neutral measure      & $s$                & DSCR covenant threshold \\
+P90    & 90\%-exceedance (downside) scenario    & $g$                & Cash-flow escalation rate \\
+       &                                        & $F_t$              & Forward / futures price \\
+       &                                        & $r^{\text{proj}}_y,r^m_y$ & Project / market return, year $y$ \\
+       &                                        & $\sigma_{\text{proj}},\sigma_m$ & Return volatility (project / market) \\
+       &                                        & $\rho$             & Project--market correlation \\
+       &                                        & $S$                & Sharpe ratio $(\E[r]-\rf)/\sigma$ \\
+       &                                        & $\alpha,\varepsilon_y,s_\varepsilon$ & OLS intercept / residual / s.d. \\
+       &                                        & $\E,\Cov,\Var$     & Expectation / covariance / variance \\
+       &                                        & $x_n;p_n,q_n$      & Scenario value; $P$ / $Q$ weights \\
+       &                                        & $\theta$           & Esscher tilt (market price of risk) \\
+       &                                        & $S_{n,t}$          & Scenario price path \\
+\bottomrule
+\end{tabular}
+}
+
+\section{The current specification}
+
+\code{compute\_hurdle\_rate} produces a single scalar hurdle rate via the Capital
+Asset Pricing Model (CAPM) and the weighted average cost of capital (WACC):
+\begin{equation}\label{eq:current}
+\begin{aligned}
+K_e &= \rf + \beta\,(\text{ERP}), &
+K_d^{\text{at}} &= K_d\,(1-\tau), \\
+\text{WACC} &= \tfrac{E}{V}K_e + \tfrac{D}{V}K_d^{\text{at}}, &
+\text{hurdle} &= \text{WACC} + \pi_{\text{proj}},
+\end{aligned}
+\end{equation}
+where $K_e$ is the cost of equity, $K_d$ the pre-tax cost of debt, ERP the equity
+risk premium, $\tau$ the tax rate, $\pi_{\text{proj}}$ an additive project risk
+premium, and $\rf$ the risk-free rate --- in practice a maturity- and
+currency-matched government-bond yield (e.g.\ a 10-year Bund or Confederation yield,
+from the central bank or a market-data provider). With the defaults ($\rf=3\%$, $\beta=0.85$, ERP $=5.5\%$, $E/V=0.40$,
+$K_d=4.5\%$, $\tau=30\%$, $\pi_{\text{proj}}=1\%$) this gives WACC $\approx 4.96\%$
+and hurdle $\approx 5.96\%$. That one number is threaded unchanged through
+\code{compute\_npv} and \code{run\_investment\_frontier}: the same rate discounts
+every size and every tariff scenario, and the project is deemed viable when its net
+present value (NPV) is positive.
+
+This is a sound \emph{deterministic} baseline. The planned move to a
+scenario-based stochastic model changes what the discount rate must represent and
+exposes assumptions currently buried in the code.
+
+\section{Why it needs to be amended}
+
+\begin{enumerate}[leftmargin=*, nosep]
+\item \textbf{The additive premium $\pi_{\text{proj}}$ is ad hoc.} No asset-pricing
+model prescribes adding a flat constant to WACC. Once the model produces a
+\emph{distribution} of cash flows, charging extra risk in the rate \emph{and}
+carrying the risk in the scenarios double-counts it.
+\item \textbf{Risk should be priced by covariance, not total spread.} A
+diversified investor prices only \emph{systematic} risk (the project's $\beta$),
+not the standalone volatility the simulation will produce. The current premium is a
+total-risk proxy and can even get the sign wrong --- storage margins peak in
+stressed states, so $\beta$ may be low or negative (a hedge).
+\item \textbf{One rate ignores who invests.} The single hurdle cannot represent
+both an on-balance-sheet utility and a levered merchant developer, which have very
+different costs of capital and financing constraints. The investor should be an
+explicit input, not a constant.
+\end{enumerate}
+
+\section{Amendments, step by step}
+
+A1 first sets out the simple special case the current code approximates; A2--A5 are
+the amendments that generalize it; A6 extends the approach to other asset classes and
+A7 collects minor fixes. Each amendment states the change, why it is needed, the
+options \emph{with their formulas}, and the decision it requires. The discounting
+model itself is assembled once, in A3 (eq.~\ref{eq:value}); A2 only fixes \emph{which
+term} carries the risk, deferring the full DCF expression to A3.
+
+\subsection*{A1.\ The total-risk (Sharpe) special case}
+The first correction to the current model is conceptual: rather than \emph{adding} a
+risk premium to the WACC (the ad-hoc $\pi_{\text{proj}}$), one \emph{compares} the
+project's risk and return to the market's. The simplest such criterion --- closest to
+the current single-hurdle setup --- is the reward-to-\emph{total}-risk (Sharpe)
+ratio,
+\begin{equation}\label{eq:sharpe}
+S_{\text{proj}}=\frac{\E[r_{\text{proj}}]-\rf}{\sigma_{\text{proj}}} \;>\;
+S_m=\frac{\E[r_m]-\rf}{\sigma_m},
+\end{equation}
+accepting when the project beats the market on reward per unit of \emph{total} risk.
+This is not a rival method but a \emph{special case} of the model in A2--A5, valid
+under three assumptions (each relaxed by the equation cited):
+\begin{itemize}[leftmargin=1.8em, nosep]
+\item[(1)] perfect market correlation, $\rho(r_{\text{proj}},r_m)=1$, so total risk
+equals systematic risk and $\beta_a=\sigma_{\text{proj}}/\sigma_m$ (general $\beta_a$:
+eq.~\ref{eq:beta});
+\item[(2)] all-equity financing ($D=0$), so the project's own return is the asset
+return --- no leverage amplification, no re-levering (eq.~\ref{eq:relever});
+\item[(3)] no ad-hoc premium and no frictions ($\pi_{\text{proj}}=0$,
+$\mathrm{DC}_t=0$; eq.~\ref{eq:dc}).
+\end{itemize}
+Under (1)--(3) the Sharpe rule (eq.~\ref{eq:sharpe}) is \emph{identical} to the model's accept
+rule $\text{NPV}>0$ at $k=\rf+\beta_a\,\text{ERP}$ (eq.~\ref{eq:rate}): the CAPM
+threshold $\E[r_{\text{proj}}]-\rf>\beta_a\,\text{ERP}$ becomes
+$(\sigma_{\text{proj}}/\sigma_m)\,\text{ERP}$ once
+$\beta_a=\sigma_{\text{proj}}/\sigma_m$. Note $\beta_a$ need \emph{not} equal $1$ ---
+only $\rho=1$ is required; the current fixed hurdle goes one step further, assuming
+the risk level \emph{a priori} rather than measuring it.
+
+The amendments are the relaxations of these assumptions: A2 moves frictions into the
+cash flow ($\mathrm{DC}_t$, eq.~\ref{eq:dc}); A4 restores leverage
+(eq.~\ref{eq:relever}); and A5 prices \emph{only} the systematic part when $\rho<1$
+(the asset beta $\beta_a$, eq.~\ref{eq:beta}) --- which is where the simplification
+typically breaks, since storage spreads are far from perfectly correlated with the
+equity market.
+
+\subsection*{A2.\ Retire $\pi_{\text{proj}}$ and fix where risk lives}
+\textbf{Why.} It is the least-grounded part of the model and the main source of
+double-counting under scenarios. The current rule
+$\text{hurdle}=\text{WACC}+\pi_{\text{proj}}$ has no asset-pricing basis.\\
+\textbf{Options.} Risk can be placed in the discount rate, in the cash flow, or
+both. Each option fixes two building blocks --- the rate $k$ (denominator) and the
+expected distress cost $\mathrm{DC}_t$ (numerator) --- which then enter the single
+DCF of eq.~\ref{eq:value}:
+\begin{itemize}[leftmargin=1.4em, nosep]
+\item[(i)] \emph{Rate / systematic.} Put risk in the rate via a project $\beta$;
+leave the cash flow at its expectation ($\mathrm{DC}_t\equiv 0$):
+\begin{equation}\label{eq:rate}
+k = \rf + \beta_{\text{proj}}\,\text{ERP}
+\quad\big(\text{levered: } k=\tfrac{E}{V}(\rf+\beta_{\text{proj}}\text{ERP})+\tfrac{D}{V}K_d(1-\tau)\big).
+\end{equation}
+\item[(ii)] \emph{Cash flow / frictions.} Keep the plain WACC ($k=\text{WACC}$,
+no $\beta$ add-on) but subtract an expected distress cost read from the simulated
+downside:
+\begin{equation}\label{eq:dc}
+\mathrm{DC}_t = p_t^{\text{dist}}\,L,
+\end{equation}
+with $p_t^{\text{dist}}$ the simulated probability of distress (e.g.\
+$P(\mathrm{DSCR}_t<1)$, see A4) and $L$ the deadweight loss given distress.
+\item[(iii)] \emph{Hybrid (recommended).} Both eq.~\ref{eq:rate} and
+eq.~\ref{eq:dc}: $k=\rf+\beta_{\text{proj}}\text{ERP}$ \emph{and}
+$\mathrm{DC}_t=p_t^{\text{dist}}L$.
+\end{itemize}
+\textbf{Decision.} Choose the risk-placement rule --- i.e.\ which of
+eq.~\ref{eq:rate} (rate) and eq.~\ref{eq:dc} (cash flow) is active in the DCF of
+eq.~\ref{eq:value}. \emph{Recommended:} (iii) --- systematic risk in the rate,
+total/downside risk only via $\mathrm{DC}_t$ or a covenant.
+
+\subsection*{A3.\ The discounting model}
+\textbf{Why.} The simulation already produces the full distribution of cash flows,
+including the intra-period price spreads (volatility) that create storage value.
+Valuing directly from these simulated cash flows --- discounted at the
+risk-adjusted rate $k$ (A2/A4) --- keeps the whole model in one consistent
+real-world ($P$) framework: one data source, one probability measure, one discount
+logic. The value is a single stream:
+\begin{equation}
+\label{eq:value}
+V = -\,\text{CAPEX} \;+\; \sum_t \frac{\E^{P}[\mathrm{CF}_t]-\mathrm{DC}_t}{(1+k)^t},
+\end{equation}
+with $\E^{P}[\mathrm{CF}_t]$ the mean simulated merchant arbitrage margin (dispatch
+against the simulated market-price path), $\mathrm{DC}_t$ the distress cost (A2),
+and $k$ the investor rate (A4). The whole cash flow is discounted at the single rate
+$k$, so the risk adjustment lives entirely in $k$ and the $\mathrm{DC}_t$ term.\\
+\textbf{Optional level check.} Calibrate / sanity-check the simulated price
+\emph{level} over the liquid horizon against the forward baseload (a one-off
+adjustment, not an embedded hourly curve), to ensure realistic price levels. This
+matters even though value comes from spreads, because with round-trip efficiency
+$\eta<1$ the energy lost each cycle is valued at the price level --- and spreads tend
+to scale with it.\\
+\textbf{Limits to state.} The price level/regime is a modelling assumption; the
+spread distribution is inherited from the historical sample (structural-change
+risk); the value is not arbitrage-/market-consistent, hence discounted at $k$, never
+$\rf$. This simulation-only treatment fits storage, whose value is the price
+\emph{spread}; for assets dominated by average price \emph{levels} (thermal,
+renewables) it is generalized in A6 by pegging those levels to traded futures.\\
+\textbf{Decision.} Whether to include the optional forward level check.
+\emph{Recommended:} include it.
+
+\subsection*{A4.\ Replace the scalar hurdle with an investor profile}
+\textbf{Why.} The discount rate $k$ in eq.~\ref{eq:value} depends on who invests; a
+single constant cannot represent both a utility and a merchant special-purpose
+vehicle (SPV).\\
+\textbf{Options.} Introduce an \code{InvestorProfile} carrying the discount basis,
+leverage, tax, and an optional debt-service-coverage constraint:
+\begin{itemize}[leftmargin=1.4em, nosep]
+\item[(a)] \emph{Utility} --- low, stable WACC, total risk negligible:
+\begin{equation}\label{eq:kutil}
+k = \text{WACC}_{\text{util}} = \tfrac{E}{V}\big(\rf+\beta_{\text{util}}\,\text{ERP}\big) + \tfrac{D}{V}K_d(1-\tau).
+\end{equation}
+\item[(b)] \emph{Merchant developer} --- diversified equity but high SPV leverage,
+where downside risk binds through a debt-service-coverage ratio (DSCR) covenant,
+not the equity rate:
+\begin{equation}\label{eq:kmerch}
+k = \rf+\beta_{\text{merch}}\,\text{ERP},
+\qquad
+\mathrm{DSCR}_t = \frac{\mathrm{CFADS}_t}{\mathrm{DS}_t}\ge s,
+\end{equation}
+sizing debt as the largest $D$ with $\min_t \mathrm{DSCR}_t \ge s$ under a downside
+(e.g.\ P90) scenario; CFADS is cash flow available for debt service, DS the debt
+service, $s$ the covenant (e.g.\ $1.3$).
+\end{itemize}
+$\beta_{\text{util}}$ and $\beta_{\text{merch}}$ are the storage \emph{equity} betas
+under each investor --- the common project asset beta $\beta_a$ of A5
+(eq.~\ref{eq:beta}) re-levered to each capital structure (eq.~\ref{eq:relever}).
+They differ through leverage, not the activity's risk:
+$\beta_{\text{merch}}>\beta_{\text{util}}$, the SPV being more highly levered.\\
+\textbf{Decision.} Which variants to ship (at least a and b), and whether the
+coverage constraint is implemented now or stubbed. The same simulated distribution
+feeds both: mean $\to$ value at $k$; downside quantiles $\to$ the covenant test and
+$p_t^{\text{dist}}$ in A2.
+
+\subsection*{A5.\ Make $\beta$ empirical --- and avoid the circularity trap}
+\textbf{Why.} If weather is simulated independently of financial markets, any
+$\beta$ estimated from the simulation is mechanically $\approx 0$: the covariance
+was never put in, so discounting at $\rf$ would be an assumption disguised as a
+result.\\
+\textbf{Options.}
+\begin{itemize}[leftmargin=1.4em, nosep]
+\item[(i)] \emph{Historical matching.} Pair each historical year $y$'s weather
+\emph{and commodity prices} with \emph{that same year's} market return $r^m_y$, form
+the project return $r^{\text{proj}}_y=\mathrm{CF}_y/\text{CAPEX}$ (an unlevered,
+hence investor-independent, asset return), and estimate by ordinary least squares
+(OLS) $r^{\text{proj}}_y=\alpha+\beta_a\,r^m_y+\varepsilon_y$:
+\begin{equation}
+\label{eq:beta}
+\hat\beta_a=\frac{\Cov(r^{\text{proj}},r^m)}{\Var(r^m)}
+       =\frac{\sum_y (r^{\text{proj}}_y-\bar r^{\text{proj}})(r^m_y-\bar r^m)}{\sum_y (r^m_y-\bar r^m)^2},
+\qquad
+\mathrm{SE}(\hat\beta_a)=\frac{s_\varepsilon}{\sqrt{\sum_y (r^m_y-\bar r^m)^2}} .
+\end{equation}
+Here $r^m_y$ is the annual total return on a broad equity index proxying the market
+portfolio (total-return series from providers such as MSCI or STOXX). There is no
+canonical ``global market'' series, so choose the index to match the marginal
+investor's diversification: a broad regional/global index (e.g.\ MSCI Europe or
+World) for an internationally diversified developer, or the national index for a
+purely domestic one --- in the project's currency and consistent with the ERP.
+\item[(ii)] Borrow $\beta_a$ from comparable listed merchant assets (unlevering
+their equity betas).
+\item[(iii)] Adopt $\beta_a=0$ explicitly, as a stated assumption (residual
+discounted at $\approx\rf$).
+\end{itemize}
+Whichever route is taken --- estimated (i), borrowed (ii), or assumed (iii) --- the
+result is the project \emph{asset} (unlevered) beta $\beta_a$, the same regardless of
+investor (since $r^{\text{proj}}$ is an unlevered return). The investor rates of A4 use the corresponding \emph{equity}
+betas, obtained by re-levering $\beta_a$ to each capital structure (Hamada):
+\begin{equation}\label{eq:relever}
+\beta_{\text{util}}=\beta_a\big[1+(1-\tau)(D/E)_{\text{util}}\big],\qquad
+\beta_{\text{merch}}=\beta_a\big[1+(1-\tau)(D/E)_{\text{merch}}\big].
+\end{equation}
+So $\beta_{\text{util}}$ and $\beta_{\text{merch}}$ differ through \emph{leverage},
+not a separate regression --- $\beta_{\text{merch}}>\beta_{\text{util}}$ because the
+SPV is more highly levered.\\
+\textbf{Decision.} Data availability (years of joint weather / commodity / market
+data) and whether to drive the simulation with contemporaneously paired historical
+years. \emph{Recommended:} (i); co-sample commodities (the dominant systematic
+channel) and report the (wide) interval
+$\hat\beta_a\pm t\cdot\mathrm{SE}(\hat\beta_a)$.
+
+\subsection*{A6.\ Generalizing to other assets: pegging levels to futures}
+\textbf{Why (and why not for storage).} Storage earns from the price \emph{spread},
+which futures do not quote, so pegging average \emph{levels} to traded futures buys
+little --- hence the simulation-only choice of A3. For \emph{other} assets the
+balance reverses: a thermal plant's margin is the (clean) spark spread (power $-$
+fuel $-$ CO$_2$) and a renewable's revenue is its capture price, both dominated by
+average price \emph{levels} that \emph{are} traded (power, gas/coal, and carbon
+(EU-ETS) futures). There, pegging levels to futures is worthwhile and the simulation
+is reserved for the residual shape/spread.
+
+\textbf{How.} Split each price into a futures-pegged \emph{level} and a simulated
+\emph{spread}. Value the pegged part off the curve under the risk-neutral measure
+$Q$ (discount at the risk-free $\rf$, sourced as in the current specification), and
+the spread under the real-world measure $P$ (discount at $k$):
+\begin{equation}\label{eq:pq}
+V = -\text{CAPEX}
++ \underbrace{\sum_t \frac{\E^{Q}[\mathrm{CF}_t]}{(1+\rf)^t}}_{\text{levels pegged to futures}}
++ \underbrace{\sum_t \frac{\E^{P}[\Delta\mathrm{CF}_t]}{(1+k)^t}}_{\text{simulated spread}},
+\end{equation}
+where the futures $F_t$ (power, fuel, CO$_2$) pin the level of each price leg and
+$\Delta\mathrm{CF}_t$ is the residual spread/shape from the simulation.
+Eq.~\ref{eq:pq} expands the simulation-only model of A3 (eq.~\ref{eq:value}): the
+second sum is that model, now carrying only the residual spread, and the first sum
+--- the futures-pegged level under $Q$, discounted at $\rf$ --- is the addition.
+
+\textbf{$P$ vs $Q$: choosing the weights.} The two measures are two sets of weights on
+the same $N$ simulated scenarios. The $P$ weights $p_n$ are the historical frequencies
+of occurrence. The $Q$ weights $q_n$ must reprice the traded future --- for the traded
+factor (the delivery-period price) with scenario value $x_n$ and forward $F$,
+$\sum_n q_n x_n = F$ with $\sum_n q_n=1$. That is one linear constraint, which
+infinitely many weightings satisfy, so a tie-breaker is needed: take the $q$
+\emph{closest to $p$} in relative entropy, $\min_q \sum_n q_n\ln(q_n/p_n)$ subject to
+the constraint. Its solution is the one-parameter exponential tilt (Esscher
+transform)
+\begin{equation}\label{eq:tilt}
+q_n = \frac{p_n\,e^{\theta x_n}}{\sum_m p_m\,e^{\theta x_m}},
+\end{equation}
+with the single $\theta$ found by a 1-D root-search so that $\sum_n q_n x_n = F$.
+Minimum relative entropy means distorting the historical distribution as little as the
+market price compels; $\theta$ \emph{is} the market price of that risk. Each further
+traded instrument (e.g.\ an option pinning the variance) adds one tilt term,
+$q_n \propto p_n \exp(\theta_1 x_n + \theta_2 x_n^2 + \dots)$.
+
+\textbf{Splitting $\mathrm{CF}$ and $\Delta\mathrm{CF}$.} Write each scenario's cash
+flow as the value at the forward level plus a residual,
+$\mathrm{CF}_{n,t}=\mathrm{CF}_t(F_t)+\Delta\mathrm{CF}_{n,t}$. The level term
+$\mathrm{CF}_t(F_t)$ is locked to traded futures and discounted at $\rf$; the residual
+is averaged under the \emph{historical} $P$ weights and discounted at $k$ --- so, as
+you expect, the forward-pegged mean is valued risk-free and the deviations carry the
+risk premium. One caveat: if the payoff is \emph{non-linear} in the spanned price --- a \emph{real
+option} with a dispatch choice (battery storage, a peaking or flexible thermal plant)
+--- then $\mathrm{CF}_t(F_t)\neq\E^{Q}[\mathrm{CF}_t]$, and the convexity value needs
+the full $Q$ distribution: $\E^{Q}[\mathrm{CF}_t]=\sum_n q_n\,\mathrm{CF}_{n,t}$ with
+the weights of eq.~\ref{eq:tilt}. For a linear payoff --- a price-taker selling a fixed
+volume (must-run baseload, an uncurtailed wind/PV plant) --- the two coincide,
+$\E^{Q}[\mathrm{CF}_t]=\mathrm{CF}_t(F_t)$, and pegging the level to $F_t$ is all that
+is required.
+
+\textbf{Inputs, and forwards above history.} The scenario prices are the
+power/fuel/CO$_2$ paths of the historical weather/commodity years (A5); $\rf$ and the
+futures are market data. A re-weighting alone cannot lift the mean above the sample,
+$\sum_n q_n x_n \le \max_n x_n$, so if a forward exceeds \emph{every} historical level
+(as carbon often does) no tilt can reach it. The level/spread split handles this by re-basing
+each historical path $S^{\text{hist}}_{n,t}$ (sample mean $\bar S^{\text{hist}}_t$)
+onto the forward $F_t$ before use:
+\begin{equation}\label{eq:shift}
+\begin{aligned}
+S_{n,t}&=F_t+\big(S^{\text{hist}}_{n,t}-\bar S^{\text{hist}}_t\big) &&\text{(shift)},\\
+S_{n,t}&=F_t\,\frac{S^{\text{hist}}_{n,t}}{\bar S^{\text{hist}}_t} &&\text{(scale)},
+\end{aligned}
+\end{equation}
+both giving scenario mean $\tfrac1N\sum_n S_{n,t}=F_t$ by construction while reusing
+the historical \emph{deviations} for the spread; use the \emph{shift} if absolute
+spreads are stationary, the \emph{scale} if proportional ones are. The tilt of
+eq.~\ref{eq:tilt} then only shapes the residual, never moves the level --- so the
+absolute level is an \emph{input} (the forward), not an output of the historical
+sample.
+
+\textbf{Decision.} Whether to keep the module storage-scoped (simulation-only, A3) or
+build the futures-pegged $P$/$Q$ split for fuel/CO$_2$-driven assets.
+\emph{Recommended:} storage scope now, but keep the price input modular so levels can
+later be pegged to futures without reworking the dispatch.
+
+\subsection*{A7.\ Minor consistency fixes (cheap, do alongside)}
+\begin{itemize}[leftmargin=*, nosep]
+\item \textbf{Nominal vs.\ real --- use nominal.} The hurdle is nominal but
+\code{compute\_npv} uses a flat (real) cash flow with no escalation, biasing NPV
+down. Adopt the \emph{nominal} convention throughout, because taxes (depreciation
+shields on nominal CAPEX) and debt service (the DSCR schedule) are fixed in nominal
+terms. Concretely: take $\rf$ from the maturity-matched government-bond yield
+(project currency) and escalate each cash-flow component by its nominal trend,
+$\mathrm{CF}_t=\mathrm{CF}_0(1+g)^t$; $\beta$ and the ERP are inflation-invariant (a
+spread), so they --- and the A5 estimate --- need no change.
+\item \textbf{Docstring/behaviour mismatches.} \code{capm.py} documents
+$\max(\text{WACC},\,\text{WACC}+\pi)$ but the code only adds $\pi$;
+\code{npv\_analysis.py} documents viability as ``NPV$>0$ \emph{and} IRR$>$hurdle''
+but the code uses NPV$>0$ only. For a conventional cash flow these are equivalent
+($\text{NPV}>0 \Leftrightarrow \text{IRR}>k$), so align text to the code rather than
+adding a redundant test.
+\end{itemize}
+
+\section{Decisions to make}
+
+\begin{center}
+\begin{tabular}{@{}p{4.6cm}p{6.0cm}p{3.6cm}@{}}
+\toprule
+\textbf{Decision} & \textbf{Options} & \textbf{Recommended} \\
+\midrule
+Where does risk live? (A2) & Rate-only / cash-flow-only / hybrid & Hybrid \\
+Forward level check (A3) & Include / omit & Include \\
+Investor variants (A4) & Utility, merchant, both & Both \\
+Coverage (DSCR) constraint (A4) & Now / stub / omit & Stub now \\
+Source of $\beta$ (A5) & Historical matching / comparables / $\beta=0$ & Historical matching \\
+Other-asset extension (A6) & Storage scope / futures-pegged $P$/$Q$ & Storage now \\
+NPV convention (A7) & Nominal / real & Nominal \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section*{Suggested next steps}
+
+\begin{enumerate}[leftmargin=*, nosep]
+\item Confirm the \textbf{investor variants} to support (the investor row above);
+this sets the module's interface.
+\item Refactor: replace the scalar hurdle with an \code{InvestorProfile}, and
+implement eq.~\ref{eq:value} (the single $P$-measure DCF discounted at $k$). Keep
+$\pi_{\text{proj}}$ removable behind the profile so old results stay reproducible.
+\item Run the empirical $\beta$ check (eq.~\ref{eq:beta}) on whatever joint history
+is available; inspect its sign, significance, and whether the chosen frontier size
+changes once $\beta$ replaces $\pi_{\text{proj}}$. If $\beta$ is indistinguishable
+from zero, the simpler near-$\rf$ rate is defensible and the change is low-risk.
+\item Only if that check shows a state-dependent (non-linear / asymmetric)
+project--market relationship, escalate to a certainty-equivalent treatment of the
+residual; otherwise a single risk-adjusted rate suffices.
+\end{enumerate}
+
+\section{References (by amendment)}
+
+Indicative literature justifying each step (verify bibliographic details before formal
+citation):
+
+\begin{itemize}[leftmargin=1.6em, nosep]
+\item[\textbf{A1}] \href{https://doi.org/10.2307/2977928}{Sharpe (1964, \emph{J.\
+Finance})} and \href{https://doi.org/10.1086/294846}{(1966, \emph{J.\ Business})} ---
+CAPM and the reward-to-variability (Sharpe) ratio;
+\href{https://doi.org/10.1111/jofi.12250}{Kr\"uger, Landier \& Thesmar (2015, \emph{J.\
+Finance})} --- the ``WACC fallacy'' (project vs.\ firm risk);
+\href{https://www.mheducation.com/highered/product/principles-of-corporate-finance-brealey.html}{Brealey,
+Myers \& Allen}, \emph{Principles of Corporate Finance}.
+\item[\textbf{A2}] \href{https://www.mheducation.com/highered/product/principles-of-corporate-finance-brealey.html}{Brealey,
+Myers \& Allen} (pricing systematic risk in the discount rate);
+\href{https://doi.org/10.1111/j.1540-6261.2007.01286.x}{Almeida \& Philippon (2007,
+\emph{J.\ Finance})} --- the risk-adjusted cost of financial distress (frictions in the
+cash flow).
+\item[\textbf{A3}] \href{https://www.wiley.com/en-us/Investment+Valuation:+Tools+and+Techniques+for+Determining+the+Value+of+Any+Asset,+4th+Edition-p-00417217}{Damodaran,
+\emph{Investment Valuation}} (scenario/simulation DCF);
+\href{https://doi.org/10.1016/0304-405x(77)90005-8}{Boyle (1977, \emph{J.\ Financial
+Economics})} --- Monte-Carlo valuation.
+\item[\textbf{A4}] \href{https://doi.org/10.1016/B978-0-12-811401-8.00001-5}{Gatti,
+\emph{Project Finance in Theory and Practice}};
+\href{https://doi.org/10.1016/B978-012770851-5.50003-8}{Yescombe, \emph{Principles of
+Project Finance}} --- DSCR-based debt sizing and sponsor-vs-SPV cost of capital.
+\item[\textbf{A5}] \href{https://doi.org/10.1111/j.1540-6261.1972.tb00971.x}{Hamada
+(1972, \emph{J.\ Finance})} --- (un)levering beta;
+\href{https://doi.org/10.2307/2327295}{Fuller \& Kerr (1981, \emph{J.\ Finance})} ---
+the pure-play method; \href{https://doi.org/10.1016/0304-405x(77)90009-5}{Roll (1977,
+\emph{J.\ Financial Economics})} --- the market-proxy problem.
+\item[\textbf{A6}] \href{https://www.wiley.com/en-us/Energy+and+Power+Risk+Management:+New+Developments+in+Modeling,+Pricing,+and+Hedging+-p-9780471104001}{Eydeland
+\& Wolyniec, \emph{Energy and Power Risk Management}} and
+\href{https://www.wiley.com/en-us/Commodities+and+Commodity+Derivatives:+Modeling+and+Pricing+for+Agriculturals,+Metals+and+Energy-p-9780470012185}{Geman,
+\emph{Commodities and Commodity Derivatives}} --- forward curves and $Q$-valuation;
+\href{https://doi.org/10.1016/s0167-9236(00)00112-3}{Deng, Johnson \& Sogomonian (2001,
+\emph{Decision Support Systems})} and
+\href{https://doi.org/10.1515/9781400830176}{Dixit \& Pindyck, \emph{Investment under
+Uncertainty}} --- generation assets as real/spark-spread options;
+\href{https://www.soa.org/globalassets/assets/library/monographs/50th-anniversary/investment-section/1999/january/m-as99-2-04.pdf}{Gerber
+\& Shiu (1994)} and \href{https://doi.org/10.1111/1467-9965.00079}{Frittelli (2000,
+\emph{Math.\ Finance})} --- the Esscher transform / minimum-entropy change of measure.
+\item[\textbf{A7}] \href{https://www.mheducation.com/highered/product/principles-of-corporate-finance-brealey.html}{Brealey,
+Myers \& Allen} (nominal vs.\ real cash flows and rates);
+\href{https://oll.libertyfund.org/titles/fisher-the-theory-of-interest}{Fisher (1930),
+\emph{The Theory of Interest}}.
+\end{itemize}
+
+\end{document}
